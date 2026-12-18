@@ -46,8 +46,12 @@ require.cache[redisPath] = {
 
 // Mock MySQL pool
 let approvedScopes;
+let mockUserBanStatus;
+let mockUserBanExpiresAt;
+let poolCalls;
 const mockPool = {
   execute: async (sql, params) => {
+    poolCalls.push({ sql, params });
     // Return mock user for SELECT queries
     if (sql.includes('SELECT') && sql.includes('FROM users')) {
       return [[{
@@ -57,6 +61,8 @@ const mockPool = {
         phone_verified: 1,
         phone_verified_at: new Date().toISOString(),
         created_at: new Date().toISOString(),
+        ban_status: mockUserBanStatus,
+        ban_expires_at: mockUserBanExpiresAt,
       }]];
     }
     // Return mock client for SELECT queries
@@ -99,6 +105,9 @@ const oauthIssuer = require('../../src/modules/oauth/oauthIssuer');
 beforeEach(() => {
   store.clear();
   approvedScopes = undefined;
+  mockUserBanStatus = 'none';
+  mockUserBanExpiresAt = null;
+  poolCalls = [];
 });
 
 // ─── User Code Format Tests ───────────────────────────────────
@@ -318,6 +327,42 @@ test('exchangeDeviceToken returns tokens when approved', async () => {
   assert.equal(result.token_type, 'Bearer');
   assert.equal(result.expires_in, 3600);
   assert.equal(result.scope, 'openid');
+});
+
+test('exchangeDeviceToken rejects an actively banned user and issues no tokens', async () => {
+  mockUserBanStatus = 'banned';
+  mockUserBanExpiresAt = null;
+  const issued = await oauthIssuer.issueDeviceCode({
+    clientId: 'test_client',
+    scope: 'openid',
+  });
+  await oauthIssuer.approveDeviceCode({ userCode: issued.userCode, userId: 123 });
+
+  await assert.rejects(
+    () => oauthIssuer.exchangeDeviceToken({ clientId: 'test_client', deviceCode: issued.deviceCode }),
+    (err) => err.name === 'OAuthError' && err.status === 401 && err.error === 'invalid_grant',
+  );
+  const userSelect = poolCalls.find(({ sql }) => sql.includes('FROM users'));
+  assert.ok(userSelect && /\bban_status\b/.test(userSelect.sql) && /\bban_expires_at\b/.test(userSelect.sql));
+  assert.equal(poolCalls.some(({ sql }) => sql.startsWith('INSERT INTO refresh_tokens')), false);
+});
+
+test('exchangeDeviceToken clears an expired ban and issues tokens', async () => {
+  mockUserBanStatus = 'banned';
+  mockUserBanExpiresAt = new Date(Date.now() - 60_000);
+  const issued = await oauthIssuer.issueDeviceCode({
+    clientId: 'test_client',
+    scope: 'openid',
+  });
+  await oauthIssuer.approveDeviceCode({ userCode: issued.userCode, userId: 123 });
+
+  const result = await oauthIssuer.exchangeDeviceToken({
+    clientId: 'test_client',
+    deviceCode: issued.deviceCode,
+  });
+
+  assert.ok(result.access_token);
+  assert.ok(poolCalls.some(({ sql }) => sql.startsWith("UPDATE users SET ban_status = 'none'")));
 });
 
 test('exchangeDeviceToken deletes device code after success (replay protection)', async () => {

@@ -117,6 +117,38 @@ QQ 继续使用既有 `/api/auth/qq`、`/api/auth/qq/callback` 与 `/api/auth/qq
 - 登录成功后重置登录限流计数与失败计数、清零 `lock_level`，写入 `login_logs`（`login_type='web'`）。
 - IP 与上次登录不同会触发"新设备登录"通知（含邮件），失败不影响登录。
 
+### `POST /api/service/validate-credentials`
+
+服务间用户名密码校验端点（供 LanLink / MindFourm 等内部服务调用），不创建会话、不返回 Cookie。
+
+- 认证：请求头 `X-Service-API-Key` 必须与环境变量 `SERVICE_API_KEY` 匹配；未配置或错误返回 `403 SERVICE_API_KEY_INVALID`。按 IP 限流 30 次/分钟（`ratelimit:service_validate`）；CSRF 豁免
+- 请求 JSON：`{ "username": "用户名", "password": "密码" }`（仅按用户名精确匹配）
+
+成功响应（200）：
+
+```json
+{
+  "valid": true,
+  "user": {
+    "id": 1,
+    "username": "player",
+    "email": "player@example.com",
+    "avatar_url": "",
+    "phone_verified": true,
+    "phone_verified_at": "2026-01-01 00:00:00"
+  }
+}
+```
+
+| 状态码 | 响应 / code | 触发条件 |
+|--------|-------------|----------|
+| 400 | `MISSING_CREDENTIALS` | 缺少 username 或 password |
+| 401 | `{ "valid": false }` | 用户不存在、密码错误或账号处于有效封禁期（不区分原因，不返回封禁原因/到期时间等细节） |
+| 403 | `SERVICE_API_KEY_INVALID` | 服务 API Key 缺失或错误 |
+| 500 | `VALIDATION_ERROR` | 校验过程异常 |
+
+注记：封禁判断与 `passwordLogin` 一致——`ban_status='banned'` 且未到期时拒绝；若 `ban_expires_at` 已过期，自动清除封禁字段并按正常用户返回；仅在密码校验通过后执行封禁检查，响应字段使用白名单，不包含 `password_hash`、`ban_status`、`ban_reason` 等敏感字段。
+
 ### 官方 Mindustry Mod Native API
 
 该接口只开放给产品策略指定的 MDTBBS 官方 public client `mdtbbs-mindustry-mod`。客户端没有 `client_secret`，任何第三方不得用此 API 收集用户密码；第三方集成继续使用 OAuth Authorization Code + PKCE。客户端必须固定使用 HTTPS `https://auth.mdtbbs.cn`，不能忽略证书错误或 HTTP fallback。

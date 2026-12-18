@@ -12,7 +12,7 @@ MindAuth OAuth 2.0 / OIDC 域的端点参考，涵盖协议端点、授权管理
 - 协议端点请求体为 **JSON**（`Content-Type: application/json`），不支持 form-encoded。
 - 对外接入流程和服务端示例见 [第三方 OAuth 接入指南](../third-party-integration.md)。MindAuth 发布 Discovery 和 UserInfo，但不签发 ID Token、也不提供 `jwks_uri`；依赖签名 ID Token 验证的客户端不适用于当前契约。
 - 当前公开契约端点：`GET /api/authorize`、`POST /api/token`、`GET /api/userinfo`、`POST /api/introspect`、`POST /api/revoke` 和 `GET /.well-known/openid-configuration`。`/api/token` 同时接收授权码和 refresh grant。旧 `POST /api/refresh` 暂作兼容。
-- RFC 8628 Device Flow 可用：`POST /api/device/code`, `GET /api/device/info`, `POST /api/device/approve`, `POST /api/device/token`; `verification_uri` 指向 React 页面 `/device`.
+- RFC 8628 Device Flow 可用：`POST /api/device/code`, `GET /api/device/info`, `POST /api/device/approve`, `POST /api/device/token`; `verification_uri` 指向 React 页面 `/device`。`/api/device/token` 兑换前会重新校验用户封禁状态：有效封禁返回 401 `invalid_grant`，封禁过期按现有登录逻辑自动解除。
 - 标准错误格式（RFC 6749）：`{ "error": "<code>", "error_description": "<中文描述>" }`。未捕获异常返回 `500 server_error`。
 - CSRF：`/token` `/refresh` `/introspect` `/revoke` `/verify` 在豁免名单中；`DELETE /authorizations/:client_id` **需要** `X-CSRF-Token`。
 - 速率限制（按 IP）：`/authorize` `/token` `/refresh` `/introspect` `/revoke` 各 60 次/分钟；`/userinfo` `/user` `/verify` 共享 30 次/分钟（`ratelimit:verify_api`）。

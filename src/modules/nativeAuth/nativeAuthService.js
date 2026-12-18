@@ -56,6 +56,15 @@ function createNativeAuthService({ pool = defaultPool, redis = defaultRedis, sen
     if (count === 1) await redis.expire(key, seconds);
     if (count > max) throw new NativeAuthError('RATE_LIMITED', 429, '操作过于频繁，请稍后重试', true);
   }
+  async function clearExpiredBanOrThrow(user) {
+    if (!user || user.ban_status !== 'banned') return;
+    const expired = user.ban_expires_at && new Date(user.ban_expires_at) < new Date();
+    if (!expired) throw new NativeAuthError('ACCOUNT_DISABLED', 403, '账号当前不可登录');
+    await pool.execute(
+      "UPDATE users SET ban_status = 'none', ban_reason = NULL, banned_by = NULL, ban_expires_at = NULL WHERE id = ?",
+      [user.id]
+    );
+  }
   async function clientConfig(clientId) {
     const [rows] = await pool.execute('SELECT client_id, enabled, allowed_methods, pkce_required FROM native_auth_clients WHERE client_id = ? LIMIT 1', [clientId]);
     const c = rows[0];
@@ -184,8 +193,9 @@ function createNativeAuthService({ pool = defaultPool, redis = defaultRedis, sen
     const claims = verifyPhoneActionTicket(ticket); const normalized = normalizePhone(phone);
     if (!isValidMainlandChinaPhone(normalized)) throw new NativeAuthError('INVALID_PHONE', 400, '手机号格式无效');
     await hitLimit(`native:phone:ip:${getClientIp(req)}`, 10, 3600); await hitLimit(`native:phone:user:${claims.sub}`, 3, 600); await hitLimit(`native:phone:number:${hmac(`phone:${normalized}`)}`, 1, 60);
-    const [users] = await pool.execute('SELECT id, phone, phone_verified FROM users WHERE id = ? LIMIT 1', [claims.sub]); const user = users[0];
+    const [users] = await pool.execute('SELECT id, phone, phone_verified, ban_status, ban_expires_at FROM users WHERE id = ? LIMIT 1', [claims.sub]); const user = users[0];
     if (!user) throw new NativeAuthError('PHONE_ACTION_INVALID', 401, '手机号验证凭据无效');
+    await clearExpiredBanOrThrow(user);
     if (user.phone_verified && user.phone !== normalized) throw new NativeAuthError('PHONE_ALREADY_BOUND', 409, '当前账号已绑定手机号');
     const [inUse] = await pool.execute('SELECT id FROM users WHERE phone = ? AND id <> ? LIMIT 1', [normalized, claims.sub]); if (inUse[0]) throw new NativeAuthError('PHONE_ALREADY_USED', 409, '手机号已被使用');
     const code = String(crypto.randomInt(100000, 1000000)); const challengeId = randomPublicId('phone'); await sendSms(normalized, code);
@@ -200,6 +210,8 @@ function createNativeAuthService({ pool = defaultPool, redis = defaultRedis, sen
     if (challenge.attempt_count >= challenge.max_attempts) throw new NativeAuthError('SMS_TOO_MANY_ATTEMPTS', 429, '验证码尝试次数过多');
     if (!timingSafeCompare(challenge.code_digest, hmac(`phone-code:${challengeId}:${code}`))) { await pool.execute('UPDATE native_phone_challenges SET attempt_count = attempt_count + 1 WHERE id = ?', [challenge.id]); throw new NativeAuthError('SMS_CODE_INVALID', 400, '验证码无效'); }
     const normalized = normalizePhone(phone); if (!isValidMainlandChinaPhone(normalized) || !timingSafeCompare(challenge.phone_hash, hmac(`phone:${normalized}`))) throw new NativeAuthError('SMS_CODE_INVALID', 400, '验证码与手机号不匹配');
+    const [userRows] = await pool.execute('SELECT id, ban_status, ban_expires_at FROM users WHERE id = ? LIMIT 1', [claims.sub]); const account = userRows[0];
+    await clearExpiredBanOrThrow(account);
     const [result] = await pool.execute('UPDATE native_phone_challenges SET consumed_at = NOW() WHERE id = ? AND consumed_at IS NULL AND expires_at > NOW()', [challenge.id]); if (result.affectedRows !== 1) throw new NativeAuthError('SMS_CODE_INVALID', 400, '验证码无效');
     try { await pool.execute('UPDATE users SET phone = ?, phone_verified = 1, phone_verified_at = NOW() WHERE id = ? AND (phone IS NULL OR phone = ?)', [normalized, claims.sub, normalized]); }
     catch (err) { if (err.code === 'ER_DUP_ENTRY') throw new NativeAuthError('PHONE_ALREADY_USED', 409, '手机号已被使用'); throw err; }
@@ -209,11 +221,22 @@ function createNativeAuthService({ pool = defaultPool, redis = defaultRedis, sen
     if (!['mdtbbs_android', 'mdtbbs_mindustry'].includes(clientId) || !process.env.NATIVE_MINDFOURM_CLIENT_SECRET || !timingSafeCompare(hashClientSecret(clientSecret || ''), hashClientSecret(process.env.NATIVE_MINDFOURM_CLIENT_SECRET))) throw new NativeAuthError('INVALID_CLIENT', 401, '服务端客户端认证失败');
     await clientConfig(clientId);
     if (!code || !codeVerifier || typeof codeVerifier !== 'string') throw new NativeAuthError('AUTHORIZATION_CODE_INVALID', 400, '授权码无效');
-    const digest = hmac(`code:${code}`); const [rows] = await pool.execute('SELECT c.*, NOW() AS db_now, u.username, u.email, u.avatar_url, u.phone_verified FROM native_authorization_codes c JOIN users u ON u.id = c.user_id WHERE c.code_digest = ? LIMIT 1', [digest]); const record = rows[0];
+    const digest = hmac(`code:${code}`); const [rows] = await pool.execute('SELECT c.*, NOW() AS db_now, u.username, u.email, u.avatar_url, u.phone_verified, u.ban_status, u.ban_expires_at FROM native_authorization_codes c JOIN users u ON u.id = c.user_id WHERE c.code_digest = ? LIMIT 1', [digest]); const record = rows[0];
     if (!record) throw new NativeAuthError('AUTHORIZATION_CODE_INVALID', 400, '授权码无效');
     if (record.client_id !== clientId) throw new NativeAuthError('AUTHORIZATION_CODE_INVALID', 400, '授权码无效');
     if (new Date(record.expires_at) <= new Date(record.db_now)) throw new NativeAuthError('AUTHORIZATION_CODE_EXPIRED', 400, '授权码已过期');
     if (!timingSafeCompare(pkceChallenge(codeVerifier), record.code_challenge)) { await audit({ transactionId: record.transaction_id, userId: record.user_id, clientId, event: 'native.auth.code.exchange.failed', resultCode: 'PKCE_VERIFICATION_FAILED', req }); throw new NativeAuthError('PKCE_VERIFICATION_FAILED', 400, 'PKCE 校验失败'); }
+    if (record.ban_status === 'banned') {
+      const expired = record.ban_expires_at && new Date(record.ban_expires_at) < new Date();
+      if (!expired) {
+        await audit({ transactionId: record.transaction_id, userId: record.user_id, clientId, event: 'native.auth.code.exchange.failed', resultCode: 'ACCOUNT_DISABLED', req });
+        throw new NativeAuthError('ACCOUNT_DISABLED', 403, '账号当前不可登录');
+      }
+      await pool.execute(
+        "UPDATE users SET ban_status = 'none', ban_reason = NULL, banned_by = NULL, ban_expires_at = NULL WHERE id = ?",
+        [record.user_id]
+      );
+    }
     const [result] = await pool.execute('UPDATE native_authorization_codes SET consumed_at = NOW() WHERE id = ? AND consumed_at IS NULL AND expires_at > NOW()', [record.id]);
     if (result.affectedRows !== 1) throw new NativeAuthError('AUTHORIZATION_CODE_CONSUMED', 400, '授权码已使用或过期');
     await pool.execute("UPDATE native_auth_transactions SET status = 'CONSUMED', consumed_at = NOW() WHERE id = ?", [record.transaction_id]); await audit({ transactionId: record.transaction_id, userId: record.user_id, clientId, event: 'native.auth.code.exchange.success', method: record.auth_method, req });

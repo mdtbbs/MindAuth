@@ -1635,12 +1635,22 @@ async function exchangeDeviceToken({ clientId, deviceCode }) {
 
   // 6. Get user info
   const [userRows] = await pool.execute(
-    'SELECT id, username, email, phone_verified, phone_verified_at, created_at FROM users WHERE id = ?',
+    'SELECT id, username, email, phone_verified, phone_verified_at, created_at, ban_status, ban_expires_at FROM users WHERE id = ?',
     [effectiveDeviceData.user_id]
   );
   const user = userRows[0];
   if (!user) {
     throw new OAuthError(400, 'access_denied', '用户不存在');
+  }
+  if (user.ban_status === 'banned') {
+    const expired = user.ban_expires_at && new Date(user.ban_expires_at) < new Date();
+    if (!expired) {
+      throw new OAuthError(401, 'invalid_grant', '用户已被封禁');
+    }
+    await pool.execute(
+      "UPDATE users SET ban_status = 'none', ban_reason = NULL, banned_by = NULL, ban_expires_at = NULL WHERE id = ?",
+      [user.id]
+    );
   }
 
   // 7. Generate tokens (reuse existing token issuance logic)

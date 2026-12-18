@@ -23,6 +23,7 @@ MindAuth 是 Mindustry 社区的 OAuth 2.0 SSO 认证服务（Express，默认�
 | 管理会话 | `admin_session` Cookie（httpOnly，24 小时） | 全部 `/api/admin/*`（除 `create`/`login`/`logout` 与测试端点） |
 | OAuth Bearer Token | `Authorization: Bearer <access_token>` 头 | `GET /api/userinfo`、`GET /api/user` |
 | 客户端凭证 | 请求体中的 `client_id` + `client_secret` | `/api/token`、`/api/refresh`、`/api/introspect`、`/api/revoke` |
+| Service API Key | 请求头 `X-Service-API-Key` | `POST /api/service/validate-credentials` |
 | ADMIN_SECRET | 请求体 `secret` 字段 | `POST /api/admin/create`、非生产的 `/api/admin/test/*` |
 
 管理端在 `admin_session` 之上还有 RBAC 权限检查（`requireAdminPermission`），索引表中标注权限名（如 `users.read`）。
@@ -76,6 +77,7 @@ MindAuth 是 Mindustry 社区的 OAuth 2.0 SSO 认证服务（Express，默认�
 | 端点 | 限额 |
 |------|------|
 | `POST /api/login` | 5 次 / 5 分钟（登录成功后重置） |
+| `POST /api/service/validate-credentials` | 30 次 / 分钟 |
 | `POST /api/register` | 5 次 / 小时 |
 | `POST /api/admin/login` | 3 次 / 15 分钟 |
 | `POST /api/admin/create` | 3 次 / 小时 |
@@ -120,7 +122,7 @@ MindAuth 是 Mindustry 社区的 OAuth 2.0 SSO 认证服务（Express，默认�
 | POST | `/api/v1/native/phone/verify` | 使用同一 ticket 消费短信 challenge 并绑定手机号 |
 | POST | `/api/v1/native/auth/exchange` | MindFourm 服务端原子消费授权码、校验 PKCE |
 
-Native 错误统一为 `{ "error": { "code", "message", "retryable", "details": [] } }`。敏感值（密码、短信码、QQ token、authorization code、PKCE verifier）不会写日志、审计表或 Redis。
+Native 错误统一为 `{ "error": { "code", "message", "retryable", "details": [] } }`。敏感值（密码、短信码、QQ token、authorization code、PKCE verifier）不会写日志、审计表或 Redis。被有效封禁的账号在密码、短信、QQ、手机号绑定与 authorization code exchange 入口均返回 `403 ACCOUNT_DISABLED`；封禁过期时按既有登录逻辑自动解除并放行。
 
 短信 challenge 仅保存手机号的 HMAC，用于 challenge 绑定与限流；验证码校验请求必须再次携带 `phone`。服务先比对 HMAC，再以 canonical phone 精确查询 `users.phone`，从而保持既有账号映射且不把 HMAC 当作数据库身份键。
 
@@ -156,6 +158,7 @@ Native 错误采用共享 API JSON 结构 `{success:false, code, message}`；常
 | GET | `/api/auth/qq` / `/api/auth/qq/callback` | 无 / 登录会话（bind） | 一次性 state | 兼容既有 QQ OAuth 登录和绑定 |
 | POST | `/api/auth/qq/complete` | 无 | 5/小时 | 兼容既有 QQ 社交注册 |
 | POST | `/api/login` | 无 | 5/5分钟 | 用户名或邮箱登录，下发 session Cookie |
+| POST | `/api/service/validate-credentials` | Service API Key | 30/分钟 | 服务间用户名密码校验；有效封禁返回 401 `{valid:false}` |
 | POST | `/api/logout` | 会话 | — | 登出并吊销当前会话 |
 | GET | `/logout` | 无（幂等） | — | SLO 浏览器登出；按注册白名单重定向回调用方（需 `redirect_uri` + `client_id`，详见 [auth.md](auth.md)） |
 | GET | `/api/me` | 会话 | — | 当前用户信息 |

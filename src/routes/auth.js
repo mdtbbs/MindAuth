@@ -63,7 +63,7 @@ router.post('/service/validate-credentials', serviceValidateLimiter, async (req,
   try {
     // 查询用户
     const [users] = await pool.execute(
-      'SELECT id, username, email, password_hash, avatar_url, phone_verified, phone_verified_at FROM users WHERE username = ? LIMIT 1',
+      'SELECT id, username, email, password_hash, avatar_url, phone_verified, phone_verified_at, ban_status, ban_expires_at FROM users WHERE username = ? LIMIT 1',
       [username]
     );
 
@@ -77,6 +77,19 @@ router.post('/service/validate-credentials', serviceValidateLimiter, async (req,
     const valid = await bcrypt.compare(password, user.password_hash);
     if (!valid) {
       return res.status(401).json({ valid: false });
+    }
+
+    // 封禁检查（与 passwordLogin 一致）：有效封禁拒绝，过期封禁自动解除。
+    // 不向调用方返回封禁原因或到期时间等细节。
+    if (user.ban_status === 'banned') {
+      const expired = user.ban_expires_at && new Date(user.ban_expires_at) < new Date();
+      if (!expired) {
+        return res.status(401).json({ valid: false });
+      }
+      await pool.execute(
+        "UPDATE users SET ban_status = 'none', ban_reason = NULL, banned_by = NULL, ban_expires_at = NULL WHERE id = ?",
+        [user.id]
+      );
     }
 
     // 返回用户信息（不包含敏感字段）
